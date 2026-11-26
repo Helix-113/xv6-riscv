@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "pinfo.h"
 
 struct cpu cpus[NCPU];
 
@@ -668,6 +669,59 @@ either_copyin(void *dst, int user_src, uint64 src, uint64 len)
     memmove(dst, (char *)src, len);
     return 0;
   }
+}
+
+// number of struct pinfo entries copied to user space per copyout()
+#define GETPROCS_CHUNK 8
+
+// Copy information about at most max processes (all states except UNUSED)
+// to the user buffer at addr.  Returns the number of entries written,
+// or -1 if max <= 0 or the user buffer is bad.
+int
+kgetprocs(uint64 addr, int max)
+{
+  struct proc *p;
+  struct proc *me = myproc();
+  struct pinfo tmp[GETPROCS_CHUNK]; // small chunk: kernel stack is 1 page
+  int n = 0;     // entries waiting in tmp
+  int total = 0; // entries already copied to user space
+
+  if (max <= 0)
+    return -1;
+
+  for (p = proc; p < &proc[NPROC] && total + n < max; p++) {
+    // same order as kwait(): wait_lock first, then p->lock.
+    acquire(&wait_lock);
+    acquire(&p->lock);
+    if (p->state != UNUSED) {
+      struct pinfo *pi = &tmp[n++];
+      memset(pi, 0, sizeof(*pi)); // do not leak stack bytes via padding
+      pi->pid = p->pid;
+      pi->ppid = p->parent ? p->parent->pid : 0;
+      pi->state = p->state;
+      pi->sz = p->sz;
+      safestrcpy(pi->name, p->name, sizeof(pi->name));
+    }
+    release(&p->lock);
+    release(&wait_lock);
+
+    // copyout() may fault pages in, so no locks may be held here.
+    if (n == GETPROCS_CHUNK) {
+      if (copyout(me->pagetable, me->sz, addr + total * sizeof(struct pinfo),
+                  (char *)tmp, n * sizeof(struct pinfo)) < 0)
+        return -1;
+      total += n;
+      n = 0;
+    }
+  }
+
+  if (n > 0) {
+    if (copyout(me->pagetable, me->sz, addr + total * sizeof(struct pinfo),
+                (char *)tmp, n * sizeof(struct pinfo)) < 0)
+      return -1;
+    total += n;
+  }
+  return total;
 }
 
 // Print a process listing to console.  For debugging.
