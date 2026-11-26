@@ -89,6 +89,14 @@ struct proc {
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
 
+  // scheduler fields (p->lock must be held):
+  int queue;      // MLFQ queue: 1 = round robin, 2 = SJF, 3 = FCFS
+  uint q_enter;   // tick at which the process last entered its queue (FCFS)
+  int wait;       // ticks spent RUNNABLE since last run/promotion (aging)
+  uint qticks;    // ticks used in the current time slice
+  int burst;      // SJF: guessed burst time
+  int confidence; // SJF: confidence in that guess, 0..100
+
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
 

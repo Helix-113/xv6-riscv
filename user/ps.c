@@ -1,4 +1,6 @@
 // ps: print the process table using the getprocs() system call.
+// With the MLFQ scheduler the queue, waiting time, burst time and
+// confidence of every process are printed as well.
 
 #include "kernel/types.h"
 #include "kernel/param.h"
@@ -40,15 +42,20 @@ padstr(const char *s, int width)
 int
 main(void)
 {
-  int n, i;
+  int n, i, mlfq;
 
   n = getprocs(procs, NPROC);
   if (n < 0) {
     fprintf(2, "ps: getprocs failed\n");
     exit(1);
   }
+  mlfq = (n > 0 && procs[0].sched == SCHED_MLFQ);
 
-  printf("PID   PPID  STATE     SIZE    NAME\n");
+  printf("PID   PPID  STATE     SIZE    NAME");
+  if (mlfq)
+    printf("      QUEUE WAIT  BURST CONF");
+  printf("\n");
+
   for (i = 0; i < n; i++) {
     struct pinfo *pi = &procs[i];
     char *st = "???";
@@ -59,7 +66,16 @@ main(void)
     padnum(pi->ppid, 6);
     padstr(st, 10);
     padnum(pi->sz, 8);
-    printf("%s\n", pi->name);
+    if (mlfq) {
+      padstr(pi->name, 10);
+      padnum(pi->queue, 6);
+      padnum(pi->wait, 6);
+      padnum(pi->burst, 6);
+      padnum(pi->confidence, 6);
+      printf("\n");
+    } else {
+      printf("%s\n", pi->name);
+    }
   }
   exit(0);
 }

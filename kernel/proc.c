@@ -6,6 +6,7 @@
 #include "proc.h"
 #include "defs.h"
 #include "pinfo.h"
+#include "sched.h"
 
 struct cpu cpus[NCPU];
 
@@ -26,6 +27,37 @@ extern char trampoline[]; // trampoline.S
 // memory model when using p->parent.
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
+
+// ---------------------------------------------------------------------
+// Scheduler support.  The scheduler is chosen when the kernel is built:
+//   make clean; make qemu SCHEDULER=RR|MLFQ|CFS   (default RR = stock xv6)
+// ---------------------------------------------------------------------
+
+// Read the tick counter without tickslock.  wakeup() runs with tickslock
+// held (from clockintr), so code reached from there must not take it
+// again.  An aligned 4-byte load is atomic on RISC-V.
+static uint
+curticks(void)
+{
+  return __atomic_load_n(&ticks, __ATOMIC_RELAXED);
+}
+
+#if defined(SCHEDULER_MLFQ)
+static int rr_last;                  // proc[] index last picked in queue 1
+static struct spinlock lcg_lock;     // protects lcg_state
+static uint64 lcg_state = LCG_SEED;
+#endif
+
+// Called with p->lock held when p goes from SLEEPING to RUNNABLE.
+static void
+sched_wake(struct proc *p)
+{
+#if defined(SCHEDULER_MLFQ)
+  p->q_enter = curticks(); // it re-enters its queue now (FCFS order)
+#else
+  (void)p;
+#endif
+}
 
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
@@ -52,6 +84,9 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+#if defined(SCHEDULER_MLFQ)
+  initlock(&lcg_lock, "lcg");
+#endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -125,6 +160,14 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+
+  // scheduler fields: new processes start in the last MLFQ queue (FCFS).
+  p->queue = QUEUE_FCFS;
+  p->q_enter = curticks();
+  p->wait = 0;
+  p->qticks = 0;
+  p->burst = DEFAULT_BURST;
+  p->confidence = DEFAULT_CONF;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -223,6 +266,7 @@ userinit(void)
 
   p = allocproc();
   initproc = p;
+  p->queue = QUEUE_RR; // init runs in the first MLFQ queue
 
   p->cwd = namei("/");
 
@@ -289,6 +333,11 @@ kfork(void)
   np->cwd = idup(p->cwd);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
+
+  // init only forks the shell, so "child of init" = shell (also after
+  // the shell is restarted).  It runs in the first MLFQ queue.
+  if (p == initproc)
+    np->queue = QUEUE_RR;
 
   pid = np->pid;
 
@@ -419,6 +468,251 @@ kwait(uint64 addr)
   }
 }
 
+#if defined(SCHEDULER_MLFQ)
+// ---------------------------------------------------------------------
+// MLFQ: queue 1 = round robin, queue 2 = SJF with confidence,
+//       queue 3 = FCFS.  Processes only move up (aging), never down.
+//
+// Locking rule used by every function below: at most ONE p->lock is held
+// at a time while scanning the table.  A candidate is chosen without
+// holding its lock, then locked and re-validated (still RUNNABLE, still
+// in the same queue) before it is used.  If another CPU took it first,
+// the scan is simply repeated.
+// ---------------------------------------------------------------------
+
+// Linear congruential generator, x' = (a*x + c) mod 2^31.
+//  * c is odd and a-1 is divisible by 4 and m = 2^31 is a power of two,
+//    so the Hull-Dobell theorem gives the full period 2^31.
+//  * The low bits of a power-of-two-modulus LCG have short periods, so
+//    the number 0..99 is taken from bits 16..30 (x >> 16), not x % 100.
+//  * 64-bit arithmetic: a * x < 2^31 * 2^31 = 2^62, no overflow.
+//  * lcg_lock makes it safe with several CPUs.
+static int
+lcg_rand100(void)
+{
+  uint64 x;
+
+  acquire(&lcg_lock);
+  lcg_state = lcg_next(lcg_state);
+  x = lcg_state;
+  release(&lcg_lock);
+  return lcg_to100(x);
+}
+
+// Queue 1: round robin.  Start the scan after the process that was picked
+// last, so every process gets its turn.  rr_last is only a hint: any value
+// is valid, so it needs no lock.
+static struct proc *
+pick_rr(void)
+{
+  int start = (__atomic_load_n(&rr_last, __ATOMIC_RELAXED) + 1) % NPROC;
+  int i, ok;
+  struct proc *p;
+
+  for (i = 0; i < NPROC; i++) {
+    p = &proc[(start + i) % NPROC];
+    acquire(&p->lock);
+    ok = (p->state == RUNNABLE && p->queue == QUEUE_RR);
+    release(&p->lock);
+    if (ok)
+      return p;
+  }
+  return 0;
+}
+
+// Queue 3: FCFS.  The process that entered the queue first (smallest
+// q_enter, ties broken by smaller pid) runs.
+static struct proc *
+pick_fcfs(void)
+{
+  struct proc *p, *best = 0;
+  uint best_enter = 0;
+  int best_pid = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && p->queue == QUEUE_FCFS) {
+      if (best == 0 || p->q_enter < best_enter ||
+          (p->q_enter == best_enter && p->pid < best_pid)) {
+        best = p;
+        best_enter = p->q_enter;
+        best_pid = p->pid;
+      }
+    }
+    release(&p->lock);
+  }
+  return best;
+}
+
+// Queue 2: SJF with confidence.  Look at the RUNNABLE processes in order
+// of burst time (ties: smaller pid).  For each one draw a number 0..99;
+// if it is <= the process's confidence, run it, otherwise go on to the
+// next one.  The last one runs whatever the draw is.
+struct sjf_cand {
+  int burst;
+  int pid;
+  uchar idx;  // index in proc[]
+  uchar conf; // confidence 0..100
+};
+_Static_assert(NPROC <= 255, "sjf_cand.idx is a uchar");
+
+static struct proc *
+pick_sjf(void)
+{
+  struct sjf_cand cand[NPROC]; // 12 bytes * 64: fits the 4 KB scheduler stack
+  struct sjf_cand c;
+  struct proc *p;
+  int n = 0, i, j;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && p->queue == QUEUE_SJF) {
+      c.burst = p->burst;
+      c.pid = p->pid;
+      c.idx = (uchar)(p - proc);
+      c.conf = (uchar)p->confidence;
+      // insertion sort by (burst, pid)
+      for (j = n; j > 0; j--) {
+        if (cand[j - 1].burst < c.burst ||
+            (cand[j - 1].burst == c.burst && cand[j - 1].pid < c.pid))
+          break;
+        cand[j] = cand[j - 1];
+      }
+      cand[j] = c;
+      n++;
+    }
+    release(&p->lock);
+  }
+  if (n == 0)
+    return 0;
+  for (i = 0; i < n - 1; i++) {
+    if (lcg_rand100() <= cand[i].conf)
+      return &proc[cand[i].idx];
+  }
+  return &proc[cand[n - 1].idx];
+}
+
+// Choose the next process: highest non-empty queue first.  Returns with
+// p->lock held and p->state already RUNNING, or 0 if nothing is RUNNABLE.
+static struct proc *
+pick_next(void)
+{
+  struct proc *p;
+  int q;
+
+  for (q = QUEUE_RR; q <= QUEUE_FCFS; q++) {
+    for (;;) {
+      if (q == QUEUE_RR)
+        p = pick_rr();
+      else if (q == QUEUE_SJF)
+        p = pick_sjf();
+      else
+        p = pick_fcfs();
+      if (p == 0)
+        break; // queue q is empty, try the next one
+
+      acquire(&p->lock);
+      if (p->state == RUNNABLE && p->queue == q) { // re-validate
+        p->state = RUNNING;
+        p->wait = 0;   // it got the CPU: waiting time restarts
+        p->qticks = 0; // fresh time slice
+        if (q == QUEUE_RR)
+          __atomic_store_n(&rr_last, (int)(p - proc), __ATOMIC_RELAXED);
+        return p;
+      }
+      release(&p->lock); // another CPU was faster: scan again
+    }
+  }
+  return 0;
+}
+
+// Is some process in a queue with higher priority than q RUNNABLE?
+static int
+higher_runnable(int q)
+{
+  struct proc *p;
+  int found = 0;
+
+  for (p = proc; p < &proc[NPROC] && !found; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && p->queue < q)
+      found = 1;
+    release(&p->lock);
+  }
+  return found;
+}
+
+// Timer interrupt on THIS cpu, called from usertrap()/kerneltrap() with
+// interrupts off and the interrupted process in myproc().  Counts the
+// time slice and decides whether to give up the CPU.  Runs on every CPU.
+void
+sched_tick(void)
+{
+  struct proc *p = myproc();
+  int q, qt, over = 0;
+
+  if (p == 0)
+    return;
+  acquire(&p->lock);
+  p->qticks++;
+  q = p->queue;
+  qt = p->qticks;
+  if (q == QUEUE_RR && qt >= RR_QUANTUM)
+    over = 1;
+  else if (q == QUEUE_SJF && qt >= SJF_QUANTUM)
+    over = 1;
+  // QUEUE_FCFS: the timer never takes the CPU away.
+  release(&p->lock);
+
+#ifdef SCHED_TRACE
+  printk("[%u] cpu%d pid %d q%d slice-tick %d\n", curticks(), cpuid(), p->pid,
+         q, qt);
+#endif
+
+  if (!over && MLFQ_PREEMPT && q > QUEUE_RR)
+    over = higher_runnable(q);
+  if (over)
+    yield();
+}
+
+// Once per clock tick (hart 0 only, from clockintr): aging.  A RUNNABLE
+// process that has waited AGING_TICKS ticks moves up one queue.  Waiting
+// time counts only while RUNNABLE; it is reset when the process runs and
+// when it is promoted.
+void
+sched_clock(void)
+{
+  struct proc *p;
+  uint now = curticks();
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE) {
+      p->wait++;
+      if (p->wait >= AGING_TICKS && p->queue > QUEUE_RR) {
+        p->queue--;
+        p->wait = 0;
+        p->q_enter = now; // new queue: FCFS arrival time is updated
+        p->qticks = 0;
+      }
+    }
+    release(&p->lock);
+  }
+}
+#else
+// Round robin (stock xv6): give up the CPU at every timer tick.
+void
+sched_tick(void)
+{
+  yield();
+}
+
+void
+sched_clock(void)
+{
+}
+#endif
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -442,6 +736,25 @@ scheduler(void)
     intr_on();
     intr_off();
 
+#if defined(SCHEDULER_MLFQ)
+    p = pick_next();
+    if (p) {
+      // p->lock is held and p->state is RUNNING (set by pick_next).
+      c->proc = p;
+      swtch(&c->context, &p->context);
+
+      // Don't re-enable interrupts on release.
+      mycpu()->intena = 0;
+
+      // Process is done running for now.
+      // It should have changed its p->state before coming back.
+      c->proc = 0;
+      release(&p->lock);
+    } else {
+      // nothing to run; stop running on this core until an interrupt.
+      asm volatile("wfi");
+    }
+#else
     int found = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
@@ -467,6 +780,7 @@ scheduler(void)
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
+#endif
   }
 }
 
@@ -589,6 +903,7 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
+        sched_wake(p);
       }
     }
     release(&p->lock);
@@ -613,6 +928,7 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->state = RUNNABLE;
+        sched_wake(p);
       }
       release(&p->lock);
       return 0;
@@ -701,6 +1017,15 @@ kgetprocs(uint64 addr, int max)
       pi->state = p->state;
       pi->sz = p->sz;
       safestrcpy(pi->name, p->name, sizeof(pi->name));
+#if defined(SCHEDULER_MLFQ)
+      pi->sched = SCHED_MLFQ;
+      pi->queue = p->queue;
+      pi->wait = p->wait;
+      pi->burst = p->burst;
+      pi->confidence = p->confidence;
+#else
+      pi->sched = SCHED_RR;
+#endif
     }
     release(&p->lock);
     release(&wait_lock);
@@ -722,6 +1047,28 @@ kgetprocs(uint64 addr, int max)
     total += n;
   }
   return total;
+}
+
+// Set the SJF burst time (> 0) and confidence (0..100) of process pid.
+// Used by tests.  Returns 0 on success, -1 on bad arguments or unknown pid.
+int
+ksetsjf(int pid, int burst, int conf)
+{
+  struct proc *p;
+
+  if (burst <= 0 || conf < 0 || conf > 100)
+    return -1;
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->pid == pid) {
+      p->burst = burst;
+      p->confidence = conf;
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
 }
 
 // Print a process listing to console.  For debugging.
@@ -752,6 +1099,10 @@ procdump(void)
     else
       state = "???";
     printk("%d %s %s", p->pid, state, p->name);
+#if defined(SCHEDULER_MLFQ)
+    printk(" q=%d wait=%d burst=%d conf=%d", p->queue, p->wait, p->burst,
+           p->confidence);
+#endif
     printk("\n");
   }
 }

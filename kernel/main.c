@@ -15,6 +15,12 @@ main()
     printkinit();
     printk("\n");
     printk("xv6 kernel is booting\n");
+#if defined(SCHEDULER_MLFQ)
+    printk("scheduler: MLFQ (RR_QUANTUM %d, AGING_TICKS %d)\n", RR_QUANTUM,
+           AGING_TICKS);
+#else
+    printk("scheduler: RR\n");
+#endif
     printk("\n");
     kinit();            // physical page allocator
     kvminit();          // create kernel page table

@@ -122,3 +122,16 @@ sys_getprocs(void)
   argint(1, &max);
   return kgetprocs(addr, max);
 }
+
+// int setsjf(int pid, int burst, int confidence)
+// Test helper: set the SJF burst time and confidence of a process.
+uint64
+sys_setsjf(void)
+{
+  int pid, burst, conf;
+
+  argint(0, &pid);
+  argint(1, &burst);
+  argint(2, &conf);
+  return ksetsjf(pid, burst, conf);
+}

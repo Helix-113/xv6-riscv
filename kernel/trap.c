@@ -81,9 +81,9 @@ usertrap(void)
   if (killed(p))
     kexit(-1);
 
-  // give up the CPU if this is a timer interrupt.
+  // timer interrupt: let the scheduler decide whether to give up the CPU.
   if (which_dev == 2)
-    yield();
+    sched_tick();
 
   prepare_return();
 
@@ -153,9 +153,9 @@ kerneltrap()
     panic("kerneltrap");
   }
 
-  // give up the CPU if this is a timer interrupt.
+  // timer interrupt: let the scheduler decide whether to give up the CPU.
   if (which_dev == 2 && myproc() != 0)
-    yield();
+    sched_tick();
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
@@ -171,6 +171,7 @@ clockintr()
     ticks++;
     wakeup(&ticks);
     release(&tickslock);
+    sched_clock(); // once per tick (hart 0 only): aging
   }
 
   // ask for the next timer interrupt. this also clears

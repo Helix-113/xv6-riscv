@@ -79,6 +79,25 @@ CFLAGS += -fno-builtin-free
 CFLAGS += -fno-builtin-memcpy -Wno-main
 CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
 CFLAGS += -I.
+
+# Scheduler selection:  make clean; make qemu SCHEDULER=MLFQ CPUS=1
+# (objects are NOT rebuilt when only these variables change, so always
+#  run "make clean" first)
+SCHEDULER ?= RR
+ifeq ($(filter $(SCHEDULER),RR MLFQ CFS),)
+$(error SCHEDULER must be RR, MLFQ or CFS (got "$(SCHEDULER)"))
+endif
+CFLAGS += -DSCHEDULER_$(SCHEDULER)
+# optional overrides for experiments
+ifdef AGING_TICKS
+CFLAGS += -DAGING_TICKS=$(AGING_TICKS)
+endif
+ifdef MLFQ_PREEMPT
+CFLAGS += -DMLFQ_PREEMPT=$(MLFQ_PREEMPT)
+endif
+ifdef SCHED_TRACE
+CFLAGS += -DSCHED_TRACE
+endif
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
 
 # Disable PIE when possible (for Ubuntu 16.10 toolchain)
@@ -153,6 +172,7 @@ UPROGS=\
 	$U/_sync\
 	$U/_ps\
 	$U/_getprocstest\
+	$U/_mlfqtest\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
