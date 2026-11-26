@@ -105,6 +105,7 @@ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
 int             kgetprocs(uint64, int);
 int             ksetsjf(int, int, int);
+int             ksetnice(int, int);
 void            sched_tick(void);
 void            sched_clock(void);
 

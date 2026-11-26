@@ -96,6 +96,9 @@ struct proc {
   uint qticks;    // ticks used in the current time slice
   int burst;      // SJF: guessed burst time
   int confidence; // SJF: confidence in that guess, 0..100
+  int nice;       // CFS: -20..19, smaller = more important
+  int weight;     // CFS: weight that goes with nice (1024 for nice 0)
+  uint64 vruntime; // CFS: virtual run time, multiplied by VRUNTIME_SCALE
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process

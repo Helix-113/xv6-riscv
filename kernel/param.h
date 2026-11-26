@@ -42,4 +42,12 @@
 #define LCG_A         1103515245UL
 #define LCG_C         12345UL
 #define LCG_MASK      0x7fffffffUL // mod 2^31
-#define LCG_SEED      2024UL       // fixed seed: runs are reproducible
+#define LCG_SEED       2024UL       // fixed seed: runs are reproducible
+
+// ---- CFS scheduler (make qemu SCHEDULER=CFS) ----
+#define NICE_MIN       -20   // smallest nice value = most important
+#define NICE_MAX       19
+#define NICE0_WEIGHT   1024  // weight of nice 0
+#define CFS_PERIOD     12    // scheduling period L, in ticks
+#define CFS_MIN_GRAN   2     // smallest time slice, in ticks
+#define VRUNTIME_SCALE 1000  // vruntime is kept multiplied by this (no floats)

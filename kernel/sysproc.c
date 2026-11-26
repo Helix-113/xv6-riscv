@@ -135,3 +135,15 @@ sys_setsjf(void)
   argint(2, &conf);
   return ksetsjf(pid, burst, conf);
 }
+
+// int setnice(int pid, int nice)
+// CFS: set the nice value (-20..19) of a process.
+uint64
+sys_setnice(void)
+{
+  int pid, nice;
+
+  argint(0, &pid);
+  argint(1, &nice);
+  return ksetnice(pid, nice);
+}

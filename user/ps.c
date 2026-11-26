@@ -1,6 +1,7 @@
 // ps: print the process table using the getprocs() system call.
 // With the MLFQ scheduler the queue, waiting time, burst time and
-// confidence of every process are printed as well.
+// confidence of every process are printed as well; with CFS the nice
+// value and vruntime.
 
 #include "kernel/types.h"
 #include "kernel/param.h"
@@ -29,6 +30,21 @@ padnum(uint64 v, int width)
     printf(" ");
 }
 
+// like padnum() for a number that may be negative (nice values)
+static void
+padint(int v, int width)
+{
+  int len = 0, t;
+
+  printf("%d", v);
+  if (v <= 0)
+    len = 1;
+  for (t = v; t != 0; t /= 10)
+    len++;
+  for (; len < width; len++)
+    printf(" ");
+}
+
 static void
 padstr(const char *s, int width)
 {
@@ -42,7 +58,7 @@ padstr(const char *s, int width)
 int
 main(void)
 {
-  int n, i, mlfq;
+  int n, i, mlfq, cfs;
 
   n = getprocs(procs, NPROC);
   if (n < 0) {
@@ -50,10 +66,13 @@ main(void)
     exit(1);
   }
   mlfq = (n > 0 && procs[0].sched == SCHED_MLFQ);
+  cfs = (n > 0 && procs[0].sched == SCHED_CFS);
 
   printf("PID   PPID  STATE     SIZE    NAME");
   if (mlfq)
     printf("      QUEUE WAIT  BURST CONF");
+  if (cfs)
+    printf("      NICE  VRUNTIME");
   printf("\n");
 
   for (i = 0; i < n; i++) {
@@ -73,6 +92,10 @@ main(void)
       padnum(pi->burst, 6);
       padnum(pi->confidence, 6);
       printf("\n");
+    } else if (cfs) {
+      padstr(pi->name, 10);
+      padint(pi->nice, 6);
+      printf("%lu\n", pi->vruntime);
     } else {
       printf("%s\n", pi->name);
     }

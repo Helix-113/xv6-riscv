@@ -46,14 +46,48 @@ curticks(void)
 static int rr_last;                  // proc[] index last picked in queue 1
 static struct spinlock lcg_lock;     // protects lcg_state
 static uint64 lcg_state = LCG_SEED;
+#elif defined(SCHEDULER_CFS)
+// min_vruntime: smallest vruntime of the RUNNABLE and RUNNING processes,
+// seen at the last timer tick; it never goes down.  vr_lock protects it.
+// Lock order: p->lock, then vr_lock.  Nothing is taken while holding vr_lock.
+static struct spinlock vr_lock;
+static uint64 min_vruntime;
+
+static uint64
+cfs_min_vruntime(void)
+{
+  uint64 v;
+
+  acquire(&vr_lock);
+  v = min_vruntime;
+  release(&vr_lock);
+  return v;
+}
+
+static void
+cfs_raise_min_vruntime(uint64 v)
+{
+  acquire(&vr_lock);
+  if (v > min_vruntime)
+    min_vruntime = v;
+  release(&vr_lock);
+}
 #endif
 
-// Called with p->lock held when p goes from SLEEPING to RUNNABLE.
+// Called with p->lock held when p becomes RUNNABLE after it was created or
+// after it slept (not when it is only preempted).
 static void
 sched_wake(struct proc *p)
 {
 #if defined(SCHEDULER_MLFQ)
   p->q_enter = curticks(); // it re-enters its queue now (FCFS order)
+#elif defined(SCHEDULER_CFS)
+  // A new or woken process must not start far behind the others, or it
+  // would keep the CPU for a long time: vruntime = max(own, min_vruntime).
+  uint64 mv = cfs_min_vruntime();
+
+  if (p->vruntime < mv)
+    p->vruntime = mv;
 #else
   (void)p;
 #endif
@@ -86,6 +120,8 @@ procinit(void)
   initlock(&wait_lock, "wait_lock");
 #if defined(SCHEDULER_MLFQ)
   initlock(&lcg_lock, "lcg");
+#elif defined(SCHEDULER_CFS)
+  initlock(&vr_lock, "vruntime");
 #endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
@@ -168,6 +204,9 @@ found:
   p->qticks = 0;
   p->burst = DEFAULT_BURST;
   p->confidence = DEFAULT_CONF;
+  p->nice = 0;
+  p->weight = NICE0_WEIGHT;
+  p->vruntime = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -349,6 +388,7 @@ kfork(void)
 
   acquire(&np->lock);
   np->state = RUNNABLE;
+  sched_wake(np);
   release(&np->lock);
 
   return pid;
@@ -699,6 +739,106 @@ sched_clock(void)
     release(&p->lock);
   }
 }
+#elif defined(SCHEDULER_CFS)
+// ---------------------------------------------------------------------
+// CFS (simplified).  Every process has a virtual run time vruntime that
+// grows by  ticks_run * 1024 / weight  (times VRUNTIME_SCALE, so integer
+// division does not lose the fraction).  The CPU always goes to the
+// RUNNABLE process with the smallest vruntime.  A running process keeps
+// the CPU for its time slice:
+//     slice = max(CFS_MIN_GRAN, CFS_PERIOD * weight / sum of weights)
+// where the sum is over all RUNNABLE and RUNNING processes.
+// Same locking rule as MLFQ: only one p->lock is held at a time while
+// scanning, and the chosen process is re-validated after locking it.
+// ---------------------------------------------------------------------
+
+// Choose the RUNNABLE process with the smallest vruntime (ties: smaller
+// pid).  Returns with p->lock held and p->state already RUNNING, or 0 if
+// nothing is RUNNABLE.
+static struct proc *
+pick_next(void)
+{
+  struct proc *p, *best;
+  uint64 best_vr = 0;
+  int best_pid = 0;
+
+  for (;;) {
+    best = 0;
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE &&
+          (best == 0 || p->vruntime < best_vr ||
+           (p->vruntime == best_vr && p->pid < best_pid))) {
+        best = p;
+        best_vr = p->vruntime;
+        best_pid = p->pid;
+      }
+      release(&p->lock);
+    }
+    if (best == 0)
+      return 0;
+
+    acquire(&best->lock);
+    if (best->state == RUNNABLE) { // re-validate
+      best->state = RUNNING;
+      best->qticks = 0; // fresh time slice
+      return best;
+    }
+    release(&best->lock); // another CPU was faster: scan again
+  }
+}
+
+// Timer interrupt on THIS cpu (from usertrap()/kerneltrap(), interrupts
+// off, interrupted process in myproc()).  Charges one tick to the running
+// process and gives up the CPU when its time slice is used up.
+void
+sched_tick(void)
+{
+  struct proc *p = myproc();
+  struct proc *q;
+  uint64 total = 0, minv = 0;
+  int any = 0, w, used, slice;
+
+  if (p == 0)
+    return;
+
+  acquire(&p->lock);
+  p->vruntime += vruntime_delta(1, p->weight);
+  p->qticks++;
+  w = p->weight;
+  used = p->qticks;
+  release(&p->lock);
+
+  // sum of weights and smallest vruntime of all RUNNABLE and RUNNING
+  // processes (p itself is RUNNING, so total >= w)
+  for (q = proc; q < &proc[NPROC]; q++) {
+    acquire(&q->lock);
+    if (q->state == RUNNABLE || q->state == RUNNING) {
+      total += q->weight;
+      if (!any || q->vruntime < minv) {
+        minv = q->vruntime;
+        any = 1;
+      }
+    }
+    release(&q->lock);
+  }
+  cfs_raise_min_vruntime(minv);
+
+  slice = cfs_slice(w, total);
+
+#ifdef SCHED_TRACE
+  printk("[%u] cpu%d pid %d vruntime %lu slice-tick %d/%d\n", curticks(),
+         cpuid(), p->pid, p->vruntime, used, slice);
+#endif
+
+  if (used >= slice)
+    yield();
+}
+
+void
+sched_clock(void)
+{
+}
 #else
 // Round robin (stock xv6): give up the CPU at every timer tick.
 void
@@ -736,7 +876,7 @@ scheduler(void)
     intr_on();
     intr_off();
 
-#if defined(SCHEDULER_MLFQ)
+#if defined(SCHEDULER_MLFQ) || defined(SCHEDULER_CFS)
     p = pick_next();
     if (p) {
       // p->lock is held and p->state is RUNNING (set by pick_next).
@@ -1023,6 +1163,10 @@ kgetprocs(uint64 addr, int max)
       pi->wait = p->wait;
       pi->burst = p->burst;
       pi->confidence = p->confidence;
+#elif defined(SCHEDULER_CFS)
+      pi->sched = SCHED_CFS;
+      pi->nice = p->nice;
+      pi->vruntime = p->vruntime;
 #else
       pi->sched = SCHED_RR;
 #endif
@@ -1071,6 +1215,29 @@ ksetsjf(int pid, int burst, int conf)
   return -1;
 }
 
+// Set the nice value (-20..19) of process pid and the weight that goes
+// with it.  Returns 0 on success, -1 if nice is out of range or pid is
+// unknown.  Only the weight used for FUTURE vruntime growth changes.
+int
+ksetnice(int pid, int nice)
+{
+  struct proc *p;
+
+  if (nice < NICE_MIN || nice > NICE_MAX)
+    return -1;
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->pid == pid) {
+      p->nice = nice;
+      p->weight = nice_to_weight(nice);
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
+}
+
 // Print a process listing to console.  For debugging.
 // Runs when user types ^P on console.
 // No lock to avoid wedging a stuck machine further.
@@ -1102,6 +1269,8 @@ procdump(void)
 #if defined(SCHEDULER_MLFQ)
     printk(" q=%d wait=%d burst=%d conf=%d", p->queue, p->wait, p->burst,
            p->confidence);
+#elif defined(SCHEDULER_CFS)
+    printk(" nice=%d vruntime=%lu", p->nice, p->vruntime);
 #endif
     printk("\n");
   }

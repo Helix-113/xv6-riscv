@@ -18,6 +18,9 @@ main()
 #if defined(SCHEDULER_MLFQ)
     printk("scheduler: MLFQ (RR_QUANTUM %d, AGING_TICKS %d)\n", RR_QUANTUM,
            AGING_TICKS);
+#elif defined(SCHEDULER_CFS)
+    printk("scheduler: CFS (period %d, min granularity %d)\n", CFS_PERIOD,
+           CFS_MIN_GRAN);
 #else
     printk("scheduler: RR\n");
 #endif
