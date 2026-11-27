@@ -2,6 +2,13 @@
 //
 // Creates children (three sleeping, one that exits at once and stays a
 // zombie until we wait for it), then checks what getprocs() reports.
+//
+// The sleeping children block in read() on a pipe. They must NOT use
+// pause(): in this xv6 pause() sleeps on the tick counter, and every
+// clock tick wakes all sleepers on it, so a pausing child is RUNNABLE
+// for a moment at every tick (and right after our own pause() returns,
+// because we are woken by the same wakeup()). A pipe read is only woken
+// by a write or close, so the child stays SLEEPING.
 
 #include "kernel/types.h"
 #include "kernel/param.h"
@@ -38,10 +45,16 @@ int
 main(void)
 {
   int kids[NCHILD];
+  int fds[2];
   int me = getpid();
-  int i, n, n2;
+  int i, n, n2, tries, asleep;
+  char c;
   struct pinfo *pi;
 
+  if (pipe(fds) < 0) {
+    printf("getprocstest: pipe failed\n");
+    exit(1);
+  }
   for (i = 0; i < NCHILD; i++) {
     kids[i] = fork();
     if (kids[i] < 0) {
@@ -51,12 +64,27 @@ main(void)
     if (kids[i] == 0) {
       if (i == NCHILD - 1)
         exit(0); // becomes a zombie: parent has not called wait yet
-      pause(300); // sleeps ~30 s unless killed
+      close(fds[1]);
+      read(fds[0], &c, 1); // sleeps until the parent closes the pipe
       exit(0);
     }
   }
 
-  pause(10); // let the children run and go to sleep / exit
+  // Wait (at most 100 ticks) until the three readers are really asleep.
+  // Their state is stable: only our close() below can wake them.
+  n = 0;
+  for (tries = 0; tries < 100; tries++) {
+    n = getprocs(procs, NPROC);
+    asleep = 0;
+    for (i = 0; i < NCHILD - 1; i++) {
+      pi = find(n, kids[i]);
+      if (pi != 0 && pi->state == ST_SLEEPING)
+        asleep++;
+    }
+    if (asleep == NCHILD - 1)
+      break;
+    pause(1);
+  }
 
   n = getprocs(procs, NPROC);
   printf("getprocs returned %d entries\n", n);
@@ -95,8 +123,9 @@ main(void)
   check(getprocs((struct pinfo *)0, 4) == -1,
         "pointer to read-only text returns -1");
 
-  for (i = 0; i < NCHILD - 1; i++)
-    kill(kids[i]);
+  // closing the last write end gives the readers end-of-file: they exit
+  close(fds[1]);
+  close(fds[0]);
   for (i = 0; i < NCHILD; i++)
     wait(0);
 

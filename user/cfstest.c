@@ -9,8 +9,15 @@
 //   make clean; make qemu SCHEDULER=CFS CPUS=1     (then: cfstest)
 //   make clean; make qemu SCHEDULER=RR  CPUS=1     (then: cfstest)
 //
-//   cfstest [ticks]   run for 'ticks' clock ticks (default 300)
-//   cfstest api       check the setnice() argument checks (fast)
+//   cfstest [ticks]                run for 'ticks' clock ticks (default 300)
+//   cfstest ticks n0 n1 n2         use these nice values instead of 0 5 10
+//                                  (cfstest 300 0 0 0: equal weights, expect equal shares)
+//   cfstest api                    check the setnice() argument checks (fast)
+//
+// After the run the table also shows the kernel's own numbers, read by
+// each child with getprocs() just before it exits: its vruntime and the
+// ticks that vruntime means (vruntime * weight / 1024000).  With CFS the
+// vruntimes of CPU-bound children end up about equal.
 
 #include "kernel/types.h"
 #include "kernel/param.h"
@@ -21,10 +28,24 @@
 static int nices[NCHILD] = {0, 5, 10};
 static int weights[NCHILD] = {1024, 335, 110}; // from the project text
 
+// the weight table of the project text (nice -20 .. 19)
+static int wtable[40] = {
+  88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+  9548,  7620,  6100,  4904,  3906,  3121,  2501,  1991,  1586,  1277,
+  1024,  820,   655,   526,   423,   335,   272,   215,   172,   137,
+  110,   87,    70,    56,    45,    36,    29,    23,    18,    15,
+};
+
 struct result {
+  int idx;
   int nice;
   long count;
+  long vruntime; // from getprocs(), read just before exit
+  int pid;
+  int pad;
 };
+
+static struct pinfo procs[NPROC];
 
 static int failures;
 
@@ -82,7 +103,7 @@ test_share(int ticks)
 {
   int fds[2], i, k, deadline = uptime() + ticks;
   struct result r[NCHILD], x;
-  long total = 0;
+  long total = 0, exp, got;
   int wsum = 0;
 
   if (pipe(fds) < 0) {
@@ -96,12 +117,22 @@ test_share(int ticks)
       exit(1);
     }
     if (pid == 0) {
+      int j, np;
+
       if (setnice(getpid(), nices[i]) < 0) {
         printf("setnice failed\n");
         exit(1);
       }
+      x.idx = i;
       x.nice = nices[i];
+      x.pid = getpid();
+      x.pad = 0;
+      x.vruntime = -1;
       x.count = spin_until(deadline);
+      np = getprocs(procs, NPROC);
+      for (j = 0; j < np; j++)
+        if (procs[j].pid == x.pid)
+          x.vruntime = (long)procs[j].vruntime;
       write(fds[1], &x, sizeof(x));
       exit(0);
     }
@@ -112,9 +143,7 @@ test_share(int ticks)
       printf("short read from pipe\n");
       exit(1);
     }
-    for (i = 0; i < NCHILD; i++)
-      if (nices[i] == x.nice)
-        r[i] = x;
+    r[x.idx] = x;
   }
   for (i = 0; i < NCHILD; i++)
     wait(0);
@@ -133,16 +162,28 @@ test_share(int ticks)
     print_ratio((long)weights[i] * 100, wsum);
     printf("%%\n");
   }
-  printf("loops(nice 0) / loops(nice 5)  = ");
+  printf("loops(child 0) / loops(child 1) = ");
   print_ratio(r[0].count, r[1].count);
-  printf("   (CFS expects about 3.06, RR about 1.00)\n");
-  printf("loops(nice 0) / loops(nice 10) = ");
+  printf("   (CFS expects about ");
+  print_ratio((long)weights[0], (long)weights[1]);
+  printf(", RR about 1.00)\n");
+  printf("loops(child 0) / loops(child 2) = ");
   print_ratio(r[0].count, r[2].count);
-  printf("   (CFS expects about 9.31, RR about 1.00)\n");
+  printf("   (CFS expects about ");
+  print_ratio((long)weights[0], (long)weights[2]);
+  printf(", RR about 1.00)\n");
 
-  // within 20% of 1024/335 = 3.057
-  if (r[1].count > 0 && r[0].count * 100 / r[1].count >= 245 &&
-      r[0].count * 100 / r[1].count <= 367)
+  // what the kernel itself charged (CFS only: vruntime is 0 in other builds)
+  printf("kernel view at the end of the run (getprocs):\n");
+  printf("nice  vruntime   ticks charged (vruntime * weight / 1024000)\n");
+  for (i = 0; i < NCHILD; i++)
+    printf("%d     %ld     %ld\n", r[i].nice, r[i].vruntime,
+           r[i].vruntime * weights[i] / 1024000);
+
+  // within 20% of w0 / w1
+  exp = (long)weights[0] * 100 / weights[1];
+  got = r[1].count > 0 ? r[0].count * 100 / r[1].count : 0;
+  if (r[1].count > 0 && got >= exp * 80 / 100 && got <= exp * 120 / 100)
     printf("RESULT: work is proportional to the weights (CFS behaviour)\n");
   else
     printf("RESULT: work is NOT proportional to the weights\n");
@@ -158,6 +199,18 @@ main(int argc, char *argv[])
     else
       printf("cfstest api: %d FAILED\n", failures);
     exit(failures != 0);
+  }
+  if (argc > 4) {
+    int i;
+
+    for (i = 0; i < NCHILD; i++) {
+      nices[i] = atoi(argv[2 + i]);
+      if (nices[i] < -20 || nices[i] > 19) {
+        printf("cfstest: nice must be -20..19\n");
+        exit(1);
+      }
+      weights[i] = wtable[nices[i] + 20];
+    }
   }
   test_share(argc > 1 ? atoi(argv[1]) : 300);
   exit(0);

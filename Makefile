@@ -174,6 +174,7 @@ UPROGS=\
 	$U/_getprocstest\
 	$U/_mlfqtest\
 	$U/_cfstest\
+	$U/_tickrate\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
