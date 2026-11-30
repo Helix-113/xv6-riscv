@@ -19,6 +19,9 @@ struct pinfo {
   // CFS only (0 with the other schedulers)
   int nice;       // -20..19
   uint64 vruntime;
+  // all schedulers (appended at the END so older fields keep their offsets)
+  uint64 rticks;  // timer ticks charged to the process while it was RUNNING
+  uint64 nsw;     // number of times the scheduler picked the process
 };
 
 #define SCHED_RR   0

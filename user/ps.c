@@ -1,7 +1,9 @@
 // ps: print the process table using the getprocs() system call.
 // With the MLFQ scheduler the queue, waiting time, burst time and
 // confidence of every process are printed as well; with CFS the nice
-// value and vruntime.
+// value and vruntime.  RTICKS (timer ticks charged to the process while it
+// was running) and SWITCHES (times it was given the CPU) are printed with
+// every scheduler.
 
 #include "kernel/types.h"
 #include "kernel/param.h"
@@ -70,10 +72,12 @@ main(void)
 
   printf("PID   PPID  STATE     SIZE    NAME");
   if (mlfq)
-    printf("      QUEUE WAIT  BURST CONF");
-  if (cfs)
-    printf("      NICE  VRUNTIME");
-  printf("\n");
+    printf("      QUEUE WAIT  BURST CONF  ");
+  else if (cfs)
+    printf("      NICE  VRUNTIME    ");
+  else
+    printf("      ");
+  printf("RTICKS  SWITCHES\n");
 
   for (i = 0; i < n; i++) {
     struct pinfo *pi = &procs[i];
@@ -85,20 +89,19 @@ main(void)
     padnum(pi->ppid, 6);
     padstr(st, 10);
     padnum(pi->sz, 8);
+    padstr(pi->name, 10);
     if (mlfq) {
-      padstr(pi->name, 10);
       padnum(pi->queue, 6);
       padnum(pi->wait, 6);
       padnum(pi->burst, 6);
       padnum(pi->confidence, 6);
-      printf("\n");
     } else if (cfs) {
-      padstr(pi->name, 10);
       padint(pi->nice, 6);
-      printf("%lu\n", pi->vruntime);
-    } else {
-      printf("%s\n", pi->name);
+      padnum(pi->vruntime, 12);
     }
+    // timer ticks charged to the process / times it was given the CPU
+    padnum(pi->rticks, 8);
+    printf("%lu\n", pi->nsw);
   }
   exit(0);
 }

@@ -99,6 +99,10 @@ struct proc {
   int nice;       // CFS: -20..19, smaller = more important
   int weight;     // CFS: weight that goes with nice (1024 for nice 0)
   uint64 vruntime; // CFS: virtual run time, multiplied by VRUNTIME_SCALE
+  // Independent accounting (all schedulers), used by the tests to check the
+  // scheduler against something that is NOT derived from vruntime:
+  uint64 rticks;   // timer ticks that hit this process while it was RUNNING
+  uint64 nsw;      // how many times the scheduler gave it the CPU
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process

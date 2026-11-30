@@ -10,6 +10,9 @@
 
 struct cpu cpus[NCPU];
 
+// defined in trap.c: timer ticks seen while myproc() == 0
+extern uint64 idle_ticks;
+
 struct proc proc[NPROC];
 
 struct proc *initproc;
@@ -207,6 +210,8 @@ found:
   p->nice = 0;
   p->weight = NICE0_WEIGHT;
   p->vruntime = 0;
+  p->rticks = 0;
+  p->nsw = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -342,7 +347,7 @@ growproc(int n)
 int
 kfork(void)
 {
-  int i, pid;
+  int i, pid, nice, weight;
   struct proc *np;
   struct proc *p = myproc();
 
@@ -382,11 +387,23 @@ kfork(void)
 
   release(&np->lock);
 
+  // CFS: like Linux, a child inherits the nice value (and so the weight) of
+  // its parent; allocproc() had set nice 0.  Its vruntime is NOT inherited:
+  // sched_wake() below starts it at min_vruntime.  The parent's fields are
+  // read under the parent's lock (setnice() may change them from another
+  // CPU); never two p->locks at the same time.
+  acquire(&p->lock);
+  nice = p->nice;
+  weight = p->weight;
+  release(&p->lock);
+
   acquire(&wait_lock);
   np->parent = p;
   release(&wait_lock);
 
   acquire(&np->lock);
+  np->nice = nice;
+  np->weight = weight;
   np->state = RUNNABLE;
   sched_wake(np);
   release(&np->lock);
@@ -695,6 +712,7 @@ sched_tick(void)
     return;
   acquire(&p->lock);
   p->qticks++;
+  p->rticks++;
   q = p->queue;
   qt = p->qticks;
   if (q == QUEUE_RR && qt >= RR_QUANTUM)
@@ -805,6 +823,7 @@ sched_tick(void)
   acquire(&p->lock);
   p->vruntime += vruntime_delta(1, p->weight);
   p->qticks++;
+  p->rticks++;
   w = p->weight;
   used = p->qticks;
   release(&p->lock);
@@ -844,6 +863,13 @@ sched_clock(void)
 void
 sched_tick(void)
 {
+  struct proc *p = myproc();
+
+  if (p == 0)
+    return;
+  acquire(&p->lock);
+  p->rticks++;
+  release(&p->lock);
   yield();
 }
 
@@ -880,6 +906,7 @@ scheduler(void)
     p = pick_next();
     if (p) {
       // p->lock is held and p->state is RUNNING (set by pick_next).
+      p->nsw++;
       c->proc = p;
       swtch(&c->context, &p->context);
 
@@ -903,6 +930,7 @@ scheduler(void)
         // to release its lock and then reacquire it
         // before jumping back to us.
         p->state = RUNNING;
+        p->nsw++;
         c->proc = p;
         swtch(&c->context, &p->context);
 
@@ -1156,6 +1184,8 @@ kgetprocs(uint64 addr, int max)
       pi->ppid = p->parent ? p->parent->pid : 0;
       pi->state = p->state;
       pi->sz = p->sz;
+      pi->rticks = p->rticks;
+      pi->nsw = p->nsw;
       safestrcpy(pi->name, p->name, sizeof(pi->name));
 #if defined(SCHEDULER_MLFQ)
       pi->sched = SCHED_MLFQ;
@@ -1272,6 +1302,10 @@ procdump(void)
 #elif defined(SCHEDULER_CFS)
     printk(" nice=%d vruntime=%lu", p->nice, p->vruntime);
 #endif
+    printk(" rticks=%lu nsw=%lu", p->rticks, p->nsw);
     printk("\n");
   }
+  // timer ticks that arrived while no process was running on a CPU
+  // (they are counted in ticks but charged to nobody)
+  printk("ticks=%u idle_ticks=%lu\n", ticks, idle_ticks);
 }

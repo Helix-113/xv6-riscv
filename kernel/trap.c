@@ -9,6 +9,11 @@
 struct spinlock tickslock;
 uint ticks;
 
+// Timer ticks that arrived while no process was running on the CPU (inside
+// scheduler() or idle).  They advance `ticks` but are charged to nobody.
+// Updated with an atomic add: every CPU can take timer interrupts.
+uint64 idle_ticks;
+
 extern char trampoline[], uservec[];
 
 // in kernelvec.S, calls kerneltrap().
@@ -154,8 +159,12 @@ kerneltrap()
   }
 
   // timer interrupt: let the scheduler decide whether to give up the CPU.
-  if (which_dev == 2 && myproc() != 0)
-    sched_tick();
+  if (which_dev == 2) {
+    if (myproc() != 0)
+      sched_tick();
+    else
+      __atomic_fetch_add(&idle_ticks, 1, __ATOMIC_RELAXED);
+  }
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
